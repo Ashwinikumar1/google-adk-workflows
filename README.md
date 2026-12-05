@@ -1,5 +1,13 @@
 # Multi-Agent Trip Planning System
 
+> [!NOTE]
+> **Fork of [MagnIeeT/google-adk-workflows](https://github.com/MagnIeeT/google-adk-workflows)**, co-authored by **Ashwini Kumar**.
+> This project is featured in the Google Cloud blog: [Build multi-agentic systems using Google ADK](https://cloud.google.com/blog/products/ai-machine-learning/build-multi-agentic-systems-using-google-adk).
+
+![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)
+![Google ADK](https://img.shields.io/badge/Google-ADK-4285F4?logo=google&logoColor=white)
+![Gemini](https://img.shields.io/badge/Gemini-2.0%20Flash-8E75B2?logo=googlegemini&logoColor=white)
+
 A sophisticated multi-agent workflow built with Google's Agent Development Kit (ADK) that demonstrates the power of specialized AI agents working together to solve complex travel planning tasks.
 
 ## 🏗️ Architecture
@@ -53,6 +61,28 @@ Each orchestration agent has its own folder with a dedicated `agent.py`:
    - Same parallel execution as ParallelAgent (flight+hotel in parallel)
    - Adds quality control: trip summary reviewer and validator
    - Ensures output meets quality standards before delivery
+
+### System Overview
+
+```mermaid
+flowchart LR
+    U["User (adk web UI)"] --> R{"Select root_agent"}
+    R --> S["simple/ - TripPlanner (sub_agents)"]
+    R --> D["dispatcher/ - TripPlanner (AgentTools)"]
+    R --> P["parallel/ - ParallelWorkflow"]
+    R --> C["self_critic/ - PlanTripWorkflow"]
+    subgraph Core["subagent.py (shared LlmAgents)"]
+        F["FlightAgent"]
+        H["HotelAgent"]
+        SG["SightseeingAgent"]
+        T["TripSummaryAgent"]
+    end
+    S --> Core
+    D --> Core
+    P --> Core
+    C --> Core
+    Core --> G["Gemini model (MODEL_NAME)"]
+```
 
 ### Workflow Patterns
 
@@ -177,9 +207,33 @@ This opens a web interface where you can:
 TripPlanner (root_agent) → Coordinates FlightAgent + HotelAgent + SightseeingAgent
 ```
 
+`LlmAgent` coordinator with `sub_agents` — the LLM transfers control to the relevant specialist.
+
+```mermaid
+flowchart TD
+    U["User request"] --> TP["TripPlanner (LlmAgent)"]
+    TP -- "transfer" --> F["FlightAgent"]
+    TP -- "transfer" --> H["HotelAgent"]
+    TP -- "transfer" --> S["SightseeingAgent"]
+```
+
 ### Dispatcher Workflow  
 ```
 DispatcherAgent → Analyzes request → Routes to appropriate tools → Compiles response
+```
+
+Specialists are wrapped as `AgentTool`s; the `TripPlanner` LLM calls them like functions and composes the final answer itself.
+
+```mermaid
+flowchart TD
+    U["User request"] --> TP["TripPlanner (LlmAgent)"]
+    TP -- "tool call" --> FT["AgentTool(FlightAgent)"]
+    TP -- "tool call" --> HT["AgentTool(HotelAgent)"]
+    TP -- "tool call" --> ST["AgentTool(SightseeingAgent)"]
+    FT -- "JSON result" --> TP
+    HT -- "JSON result" --> TP
+    ST -- "JSON result" --> TP
+    TP --> O["Structured trip plan"]
 ```
 
 ### Parallel Workflow
@@ -187,9 +241,58 @@ DispatcherAgent → Analyzes request → Routes to appropriate tools → Compile
 SightseeingAgent → FlightAgent + HotelAgent (parallel) → TripSummaryAgent
 ```
 
+```mermaid
+flowchart LR
+    U["User request"] --> SQ
+    subgraph SQ["ParallelWorkflow (SequentialAgent)"]
+        direction LR
+        S["SightseeingAgent"] --> PP
+        subgraph PP["ParallelTripPlanner (ParallelAgent)"]
+            F["FlightAgent"]
+            H["HotelAgent"]
+        end
+        PP --> T["TripSummaryAgent (output_key: trip_summary)"]
+    end
+    T --> O["Travel itinerary"]
+```
+
 ### Self-Critic Workflow
 ```
 SightseeingAgent → FlightAgent + HotelAgent (parallel) → TripSummaryAgent → Reviewer → Validator
+```
+
+```mermaid
+flowchart LR
+    U["User request"] --> S["SightseeingAgent"]
+    subgraph SQ["PlanTripWorkflow (SequentialAgent)"]
+        direction LR
+        S --> PP
+        subgraph PP["ParallelTripPlanner (ParallelAgent)"]
+            F["FlightAgent"]
+            H["HotelAgent"]
+        end
+        PP --> T["TripSummaryAgent (writes state.trip_summary)"]
+        T --> R["TripSummaryReviewer (writes state.review_status)"]
+        R --> V{"ValidateTripSummary (BaseAgent): review_status == 'pass'?"}
+    end
+    V -- "pass" --> O["Emit validated trip summary"]
+    V -- "fail" --> N["No final event emitted"]
+```
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Seq as PlanTripWorkflow
+    participant Par as ParallelTripPlanner
+    participant State as Session State
+    User->>Seq: Trip request
+    Seq->>Seq: SightseeingAgent
+    Seq->>Par: Run FlightAgent + HotelAgent concurrently
+    Par-->>Seq: Flight JSON, Hotel JSON
+    Seq->>State: TripSummaryAgent sets trip_summary
+    Seq->>State: TripSummaryReviewer sets review_status
+    Seq->>State: ValidateTripSummary reads both keys
+    Seq-->>User: Validated summary (if pass)
 ```
 
 ## 🧪 Development
@@ -209,8 +312,7 @@ adk_workflows/
 │   └── agent.py           # Quality assurance workflow
 ├── requirements.txt       # Dependencies
 ├── env.example           # Environment template
-├── README.md             # Documentation
-└── SETUP_INSTRUCTIONS.md # Setup guide
+└── README.md             # Documentation
 ```
 
 ### Adding New Agents
@@ -236,6 +338,10 @@ adk_workflows/
 4. **Efficiency**: Parallel execution for independent tasks
 5. **Quality**: Built-in review and validation processes
 6. **Flexibility**: Modular design allows easy customization
+
+## 👤 Author
+
+**Ashwini Kumar** — https://github.com/Ashwinikumar1 (co-author; original repository: [MagnIeeT/google-adk-workflows](https://github.com/MagnIeeT/google-adk-workflows))
 
 ## 🤝 Contributing
 
