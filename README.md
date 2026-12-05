@@ -62,28 +62,19 @@ Each orchestration agent has its own folder with a dedicated `agent.py`:
    - Adds quality control: trip summary reviewer and validator
    - Ensures output meets quality standards before delivery
 
-### System Overview
+### Google Cloud Architecture (reference deployment)
 
-```mermaid
-flowchart LR
-    U["User (adk web UI)"] --> R{"Select root_agent"}
-    R --> S["simple/ - TripPlanner (sub_agents)"]
-    R --> D["dispatcher/ - TripPlanner (AgentTools)"]
-    R --> P["parallel/ - ParallelWorkflow"]
-    R --> C["self_critic/ - PlanTripWorkflow"]
-    subgraph Core["subagent.py (shared LlmAgents)"]
-        F["FlightAgent"]
-        H["HotelAgent"]
-        SG["SightseeingAgent"]
-        T["TripSummaryAgent"]
-    end
-    S --> Core
-    D --> Core
-    P --> Core
-    C --> Core
-    Core --> G["Gemini model (MODEL_NAME)"]
-```
+> [!NOTE]
+> The repo runs locally with `adk web` and a Gemini API key. The diagram below is a **reference deployment on Google Cloud**, not a description of an existing deployment.
 
+![Google Cloud Architecture](docs/architecture/gcp_architecture.png)
+
+- **Cloud Run** hosts the ADK app (`adk api_server` / web UI) packaged from this repo; each folder (`simple/`, `dispatcher/`, `parallel/`, `self_critic/`) exposes a selectable `root_agent`. Vertex AI Agent Engine is an alternative managed runtime.
+- **Vertex AI (Gemini 2.0 Flash)** serves every `LlmAgent` call (`MODEL_NAME`), authenticated through Application Default Credentials instead of an API key.
+- **Cloud SQL** (or Agent Engine Sessions) persists ADK session state such as `trip_summary` and `review_status` across requests.
+- **Identity-Aware Proxy, IAM & Secret Manager** gate access to the endpoint, run the service as a least-privilege service account, and keep any remaining secrets out of code.
+- **Cloud Build → Artifact Registry** builds and deploys the container; **Cloud Logging, Trace & Monitoring** capture agent events, latency and errors.
+- Diagram source: [`docs/architecture/gcp_architecture.py`](docs/architecture/gcp_architecture.py) (rendered with the `diagrams` library).
 ### Workflow Patterns
 
 - **Parallel Execution**: Flight and hotel bookings run concurrently for efficiency
@@ -209,14 +200,6 @@ TripPlanner (root_agent) → Coordinates FlightAgent + HotelAgent + SightseeingA
 
 `LlmAgent` coordinator with `sub_agents` — the LLM transfers control to the relevant specialist.
 
-```mermaid
-flowchart TD
-    U["User request"] --> TP["TripPlanner (LlmAgent)"]
-    TP -- "transfer" --> F["FlightAgent"]
-    TP -- "transfer" --> H["HotelAgent"]
-    TP -- "transfer" --> S["SightseeingAgent"]
-```
-
 ### Dispatcher Workflow  
 ```
 DispatcherAgent → Analyzes request → Routes to appropriate tools → Compiles response
@@ -224,59 +207,14 @@ DispatcherAgent → Analyzes request → Routes to appropriate tools → Compile
 
 Specialists are wrapped as `AgentTool`s; the `TripPlanner` LLM calls them like functions and composes the final answer itself.
 
-```mermaid
-flowchart TD
-    U["User request"] --> TP["TripPlanner (LlmAgent)"]
-    TP -- "tool call" --> FT["AgentTool(FlightAgent)"]
-    TP -- "tool call" --> HT["AgentTool(HotelAgent)"]
-    TP -- "tool call" --> ST["AgentTool(SightseeingAgent)"]
-    FT -- "JSON result" --> TP
-    HT -- "JSON result" --> TP
-    ST -- "JSON result" --> TP
-    TP --> O["Structured trip plan"]
-```
-
 ### Parallel Workflow
 ```
 SightseeingAgent → FlightAgent + HotelAgent (parallel) → TripSummaryAgent
 ```
 
-```mermaid
-flowchart LR
-    U["User request"] --> SQ
-    subgraph SQ["ParallelWorkflow (SequentialAgent)"]
-        direction LR
-        S["SightseeingAgent"] --> PP
-        subgraph PP["ParallelTripPlanner (ParallelAgent)"]
-            F["FlightAgent"]
-            H["HotelAgent"]
-        end
-        PP --> T["TripSummaryAgent (output_key: trip_summary)"]
-    end
-    T --> O["Travel itinerary"]
-```
-
 ### Self-Critic Workflow
 ```
 SightseeingAgent → FlightAgent + HotelAgent (parallel) → TripSummaryAgent → Reviewer → Validator
-```
-
-```mermaid
-flowchart LR
-    U["User request"] --> S["SightseeingAgent"]
-    subgraph SQ["PlanTripWorkflow (SequentialAgent)"]
-        direction LR
-        S --> PP
-        subgraph PP["ParallelTripPlanner (ParallelAgent)"]
-            F["FlightAgent"]
-            H["HotelAgent"]
-        end
-        PP --> T["TripSummaryAgent (writes state.trip_summary)"]
-        T --> R["TripSummaryReviewer (writes state.review_status)"]
-        R --> V{"ValidateTripSummary (BaseAgent): review_status == 'pass'?"}
-    end
-    V -- "pass" --> O["Emit validated trip summary"]
-    V -- "fail" --> N["No final event emitted"]
 ```
 
 ```mermaid
@@ -327,9 +265,6 @@ adk_workflows/
 3. Import core agents from `subagent.py`
 
 
-
-
-
 ## 🎯 Benefits of Multi-Agent Architecture
 
 1. **Specialization**: Each agent excels in its specific domain
@@ -338,6 +273,34 @@ adk_workflows/
 4. **Efficiency**: Parallel execution for independent tasks
 5. **Quality**: Built-in review and validation processes
 6. **Flexibility**: Modular design allows easy customization
+
+## 🧭 What I built — step by step
+
+1. **Specialist agents** — defined `FlightAgent`, `HotelAgent`, `SightseeingAgent` and `TripSummaryAgent` as ADK `LlmAgent`s in `subagent.py`, each with a narrow instruction and JSON output contract.
+2. **Simple coordinator** (`simple/`) — a `TripPlanner` LlmAgent that delegates via `sub_agents` (LLM-driven transfer).
+3. **Dispatcher** (`dispatcher/`) — wrapped specialists as `AgentTool`s so the planner calls them like functions and composes the final answer.
+4. **Parallel workflow** (`parallel/`) — `SequentialAgent` of sightseeing → `ParallelAgent`(flight + hotel) → summary, with `output_key` writing to session state.
+5. **Self-critic workflow** (`self_critic/`) — added a `TripSummaryReviewer` LlmAgent and a custom `BaseAgent` (`ValidateTripSummary`) that only emits the summary when `review_status == 'pass'`.
+6. **Config & run** — model and key loaded from `.env` (template: `env.example`), all four patterns testable side by side in `adk web`.
+
+## 🔐 Security
+
+- **Secrets**: only `env.example` (placeholder values) is committed; `.env` is git-ignored. In production use Vertex AI with ADC and keep any remaining secrets in **Secret Manager**.
+- **IAM**: run the service under a dedicated service account with least privilege (e.g. `roles/aiplatform.user`, log writer); no user-managed key files.
+- **Endpoint auth**: put the ADK API behind **Identity-Aware Proxy** or Cloud Run IAM auth; do not expose `adk web` publicly.
+- **PII / data handling**: trip requests may contain names, dates and locations — avoid logging raw prompts in production, set retention on logs and session storage.
+- **Prompt injection & tool guardrails**: agents currently only generate (mock) JSON and have no real booking tools; before wiring real APIs, add input validation, schema-validated outputs, allow-listed tools and human confirmation for bookings (ADK `before_tool_callback` / `before_model_callback`).
+- **Audit logging**: enable Cloud Audit Logs and structured Cloud Logging of agent events (`ValidateTripSummary` currently uses `print`).
+
+## 🚀 Path to Production
+
+- **Deploy target**: containerize and deploy to **Cloud Run** (`adk deploy cloud_run`) or **Vertex AI Agent Engine** (`adk deploy agent_engine`); switch to Vertex AI Gemini via `GOOGLE_GENAI_USE_VERTEXAI=TRUE`.
+- **CI/CD**: **Cloud Build** pipeline — lint, `pytest`, ADK evals, build image to Artifact Registry, deploy with staged rollout.
+- **Sessions**: replace in-memory sessions with a persistent session service (Cloud SQL / Agent Engine Sessions).
+- **Observability**: Cloud Logging + **Cloud Trace** (OpenTelemetry) per agent/tool span; Monitoring dashboards and alerts on latency and error rate.
+- **Evaluation**: build an `adk eval` dataset of trip requests to compare the four orchestration patterns on quality, latency and token cost.
+- **Scaling & cost**: Cloud Run autoscaling with concurrency limits; prefer the parallel pattern for latency, cap tokens, and track spend with budgets/labels.
+- **Governance**: replace mock JSON with real, approved provider APIs; model version pinning, Model Armor / safety settings, and documented data retention.
 
 ## 👤 Author
 
